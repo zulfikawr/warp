@@ -107,13 +107,30 @@ func (m *SessionManager) GetOrCreateSession(sessionID, filename string, totalSiz
 	if err != nil {
 		return nil, fmt.Errorf("failed to sanitize filename: %w", err)
 	}
-	outPath := findUniqueFilename(destDir, sanitized)
-	session.FilePath = outPath
 
-	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create file: %w", err)
+	// Create the file exclusively so that two goroutines can never end up
+	// writing to the same path. findUniqueFilename is only unique at the
+	// moment it is called, so the name is re-checked when the file is opened:
+	// opening without O_EXCL would truncate the file another goroutine is
+	// already writing to.
+	var outPath string
+	var f *os.File
+	for attempt := 0; attempt < 1000; attempt++ {
+		candidate := findUniqueFilename(destDir, sanitized)
+		file, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		if err == nil {
+			outPath = candidate
+			f = file
+			break
+		}
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("failed to create file: %w", err)
+		}
 	}
+	if f == nil {
+		return nil, fmt.Errorf("failed to create file: too many name collisions for %q", sanitized)
+	}
+	session.FilePath = outPath
 
 	if totalSize > 0 {
 		if err := f.Truncate(totalSize); err != nil {
@@ -126,7 +143,9 @@ func (m *SessionManager) GetOrCreateSession(sessionID, filename string, totalSiz
 
 	// Atomically store the session - if another goroutine created it first, use theirs
 	if actual, loaded := m.uploadSessions.LoadOrStore(sessionID, session); loaded {
-		// Another goroutine created the session first, close our file and use theirs
+		// Another goroutine created the session first, close our file and use theirs.
+		// Our file was created exclusively, so removing it cannot affect the
+		// file the winner is using.
 		_ = f.Close()
 		_ = os.Remove(outPath)
 		return actual.(*uploadSession), nil

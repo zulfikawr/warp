@@ -75,9 +75,12 @@ func (s *Server) handleParallelChunk(w http.ResponseWriter, r *http.Request, fil
 		}
 	}
 
-	// Validate chunk size (content length)
+	// Validate chunk size (content length).
+	// The final chunk of a transfer carries whatever bytes remain of the file,
+	// so it is legitimately allowed to be smaller than MinChunkSize.
 	if r.ContentLength > 0 {
-		if err := ValidateChunkSize(r.ContentLength); err != nil {
+		isFinalChunk := chunkID == chunkTotal-1
+		if err := ValidateChunkSizeForPosition(r.ContentLength, isFinalChunk); err != nil {
 			logging.Warn("Invalid chunk size", zap.Int64("size", r.ContentLength), zap.Error(err))
 			http.Error(w, fmt.Sprintf("invalid chunk size: %v", err), http.StatusBadRequest)
 			return
@@ -231,6 +234,14 @@ func (session *uploadSession) writeChunk(chunkID int, offset int64, data []byte)
 
 		session.ChunksWritten[chunkID] = true
 		session.LastActivity = time.Now()
+	}
+
+	// Mark the session complete as soon as the final chunk has been written.
+	// The upload path relies on this to close the file handle, release the
+	// session and signal completion to watchers (e.g. inotify CLOSE_WRITE).
+	// Without it the file stays open and the transfer is never finalized.
+	if len(session.ChunksWritten) >= session.TotalChunks {
+		session.complete = true
 	}
 
 	// Emit progress event
