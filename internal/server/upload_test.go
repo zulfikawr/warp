@@ -141,7 +141,7 @@ func fileIsOpen(t *testing.T, path string) bool {
 
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
-		return false
+		t.Skipf("cannot inspect /proc/self/fd: %v", err)
 	}
 	for _, entry := range entries {
 		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
@@ -360,5 +360,81 @@ func TestValidateChunkSizeRejectsUndersizedChunk(t *testing.T) {
 	}
 	if err := ValidateChunkSize(int64(MaxChunkSize) + 1); err == nil {
 		t.Error("expected a chunk above MaxChunkSize to be rejected")
+	}
+}
+
+// TestUploadChunkRejectsShortBody verifies that a chunk whose body is shorter
+// than the bytes expected at its offset is rejected before being recorded.
+// Regression test for Sourcery review: incomplete chunks could be marked
+// written, completing the session with missing data.
+func TestUploadChunkRejectsShortBody(t *testing.T) {
+	dir := t.TempDir()
+	server := newTestServer(t, dir)
+
+	// Final chunk declares 1024 bytes remaining but sends only 100.
+	request := httptest.NewRequest(http.MethodPost, uploadPath, bytes.NewReader(make([]byte, 100)))
+	request.Header.Set("X-File-Name", "short.bin")
+	request.Header.Set("X-Upload-Session", "test-session-short")
+	request.Header.Set("X-Chunk-Id", "0")
+	request.Header.Set("X-Chunk-Total", "1")
+	request.Header.Set("X-Upload-Offset", "0")
+	request.Header.Set("X-Upload-Total", "1024")
+	request.Header.Set("Content-Type", "application/octet-stream")
+
+	recorder := httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for short chunk body, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "short.bin")); err == nil {
+		// File may exist from session creation, but session must not be complete.
+		session, ok := server.SessionMgr.GetSession("test-session-short")
+		if ok && session.isComplete() {
+			t.Fatal("session must not be complete after a short chunk was rejected")
+		}
+	}
+}
+
+// TestUploadChunkRejectsMismatchedSessionMetadata verifies that a request
+// cannot reuse an existing session ID with different chunk totals.
+// Regression test for Sourcery review: mismatched metadata could cause a
+// chunk to be misclassified as final or complete the session early.
+func TestUploadChunkRejectsMismatchedSessionMetadata(t *testing.T) {
+	dir := t.TempDir()
+	server := newTestServer(t, dir)
+	chunkSize := 2 * 1024 * 1024
+	data := make([]byte, chunkSize+1024)
+
+	// Create a valid session with 2 chunks.
+	request := httptest.NewRequest(http.MethodPost, uploadPath, bytes.NewReader(data[:chunkSize]))
+	request.Header.Set("X-File-Name", "meta.bin")
+	request.Header.Set("X-Upload-Session", "test-session-meta")
+	request.Header.Set("X-Chunk-Id", "0")
+	request.Header.Set("X-Chunk-Total", "2")
+	request.Header.Set("X-Upload-Offset", "0")
+	request.Header.Set("X-Upload-Total", strconv.Itoa(len(data)))
+	request.Header.Set("Content-Type", "application/octet-stream")
+	recorder := httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("initial chunk failed: %d %s", recorder.Code, recorder.Body.String())
+	}
+
+	// Reuse the same session ID but lie about total chunks.
+	bad := make([]byte, 1024)
+	request = httptest.NewRequest(http.MethodPost, uploadPath, bytes.NewReader(bad))
+	request.Header.Set("X-File-Name", "meta.bin")
+	request.Header.Set("X-Upload-Session", "test-session-meta")
+	request.Header.Set("X-Chunk-Id", "1")
+	request.Header.Set("X-Chunk-Total", "1")
+	request.Header.Set("X-Upload-Offset", strconv.Itoa(chunkSize))
+	request.Header.Set("X-Upload-Total", strconv.Itoa(len(data)))
+	request.Header.Set("Content-Type", "application/octet-stream")
+	recorder = httptest.NewRecorder()
+	server.httpServer.Handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for mismatched chunk total, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 }

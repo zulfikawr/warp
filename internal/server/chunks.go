@@ -48,7 +48,8 @@ func (s *Server) handleParallelChunk(w http.ResponseWriter, r *http.Request, fil
 		return
 	}
 
-	// Validate chunk ID
+	// Validate chunk ID against the request's own total first so that the
+	// session lookup is only done for structurally plausible requests.
 	if err := ValidateChunkID(chunkID, chunkTotal); err != nil {
 		logging.Warn("Invalid chunk ID", zap.Int("chunk_id", chunkID), zap.Int("total", chunkTotal), zap.Error(err))
 		http.Error(w, fmt.Sprintf("invalid chunk ID: %v", err), http.StatusBadRequest)
@@ -66,28 +67,8 @@ func (s *Server) handleParallelChunk(w http.ResponseWriter, r *http.Request, fil
 		totalSize, _ = strconv.ParseInt(totalHeader, 10, 64)
 	}
 
-	// Validate offset if we know the total size
-	if totalSize > 0 {
-		if err := ValidateOffset(offset, totalSize); err != nil {
-			logging.Warn("Invalid offset", zap.Int64("offset", offset), zap.Int64("total_size", totalSize), zap.Error(err))
-			http.Error(w, fmt.Sprintf("invalid offset: %v", err), http.StatusBadRequest)
-			return
-		}
-	}
-
-	// Validate chunk size (content length).
-	// The final chunk of a transfer carries whatever bytes remain of the file,
-	// so it is legitimately allowed to be smaller than MinChunkSize.
-	if r.ContentLength > 0 {
-		isFinalChunk := chunkID == chunkTotal-1
-		if err := ValidateChunkSizeForPosition(r.ContentLength, isFinalChunk); err != nil {
-			logging.Warn("Invalid chunk size", zap.Int64("size", r.ContentLength), zap.Error(err))
-			http.Error(w, fmt.Sprintf("invalid chunk size: %v", err), http.StatusBadRequest)
-			return
-		}
-	}
-
-	// Get or create upload session
+	// Get or create upload session before trusting the request's chunk metadata.
+	// The session holds the canonical total size / chunk count for the upload.
 	session, err := s.SessionMgr.GetOrCreateSession(sessionID, filename, totalSize, chunkTotal, dest)
 	if err != nil {
 		logging.Error("Failed to create session", zap.String("session_id", sessionID[:8]), zap.String("filename", filename), zap.Error(err))
@@ -95,12 +76,97 @@ func (s *Server) handleParallelChunk(w http.ResponseWriter, r *http.Request, fil
 		return
 	}
 
-	// Read chunk data
-	chunkData, err := io.ReadAll(io.LimitReader(r.Body, r.ContentLength))
+	// Reject requests whose metadata disagrees with the existing session.
+	session.mu.Lock()
+	canonicalTotalSize := session.TotalSize
+	canonicalTotalChunks := session.TotalChunks
+	session.mu.Unlock()
+
+	if totalSize > 0 && canonicalTotalSize > 0 && totalSize != canonicalTotalSize {
+		http.Error(w, "upload total does not match session", http.StatusBadRequest)
+		return
+	}
+	if chunkTotal != canonicalTotalChunks {
+		http.Error(w, "chunk total does not match session", http.StatusBadRequest)
+		return
+	}
+	if err := ValidateChunkID(chunkID, canonicalTotalChunks); err != nil {
+		logging.Warn("Invalid chunk ID for session", zap.Int("chunk_id", chunkID), zap.Int("total", canonicalTotalChunks), zap.Error(err))
+		http.Error(w, fmt.Sprintf("invalid chunk ID: %v", err), http.StatusBadRequest)
+		return
+	}
+	if canonicalTotalSize > 0 {
+		if err := ValidateOffset(offset, canonicalTotalSize); err != nil {
+			logging.Warn("Invalid offset", zap.Int64("offset", offset), zap.Int64("total_size", canonicalTotalSize), zap.Error(err))
+			http.Error(w, fmt.Sprintf("invalid offset: %v", err), http.StatusBadRequest)
+			return
+		}
+	}
+
+	expectedLen, err := s.expectedChunkLength(chunkID, offset, canonicalTotalSize, canonicalTotalChunks)
+	if err != nil {
+		logging.Warn("Invalid chunk metadata", zap.Int("chunk_id", chunkID), zap.Int64("offset", offset), zap.Error(err))
+		http.Error(w, fmt.Sprintf("invalid chunk metadata: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	// Validate the declared Content-Length before reading the body.
+	if r.ContentLength > 0 {
+		if r.ContentLength > MaxChunkSize {
+			logging.Warn("Invalid chunk size", zap.Int64("size", r.ContentLength))
+			http.Error(w, fmt.Sprintf("invalid chunk size: chunk size too large: %d bytes (max: %d)", r.ContentLength, MaxChunkSize), http.StatusBadRequest)
+			return
+		}
+		if expectedLen >= 0 {
+			if r.ContentLength != expectedLen {
+				logging.Warn("Chunk Content-Length does not match expected size", zap.Int64("content_length", r.ContentLength), zap.Int64("expected", expectedLen))
+				http.Error(w, fmt.Sprintf("invalid chunk size: expected %d bytes, got %d", expectedLen, r.ContentLength), http.StatusBadRequest)
+				return
+			}
+		} else {
+			// Unknown total size: fall back to basic validation.
+			isFinalChunk := chunkID == canonicalTotalChunks-1
+			if err := ValidateChunkSizeForPosition(r.ContentLength, isFinalChunk); err != nil {
+				logging.Warn("Invalid chunk size", zap.Int64("size", r.ContentLength), zap.Error(err))
+				http.Error(w, fmt.Sprintf("invalid chunk size: %v", err), http.StatusBadRequest)
+				return
+			}
+		}
+	}
+
+	// Read chunk data. Always cap to the expected size (or MaxChunkSize+1 when
+	// unknown) to prevent oversized reads.
+	readLimit := expectedLen
+	if readLimit < 0 || readLimit > MaxChunkSize {
+		readLimit = MaxChunkSize
+	}
+	chunkData, err := io.ReadAll(io.LimitReader(r.Body, readLimit+1))
 	if err != nil {
 		logging.Error("Failed to read chunk", zap.Int("chunk_id", chunkID), zap.String("session_id", sessionID[:8]), zap.Error(err))
 		http.Error(w, "read error", http.StatusInternalServerError)
 		return
+	}
+	if expectedLen >= 0 {
+		if int64(len(chunkData)) != expectedLen {
+			logging.Warn("Chunk body length does not match expected size", zap.Int("actual", len(chunkData)), zap.Int64("expected", expectedLen), zap.Int("chunk_id", chunkID))
+			http.Error(w, fmt.Sprintf("invalid chunk size: expected %d bytes, got %d", expectedLen, len(chunkData)), http.StatusBadRequest)
+			return
+		}
+	} else {
+		// Unknown total size: reject empty bodies and enforce basic limits.
+		isFinalChunk := chunkID == canonicalTotalChunks-1
+		if int64(len(chunkData)) > MaxChunkSize {
+			http.Error(w, "invalid chunk size: chunk size too large", http.StatusBadRequest)
+			return
+		}
+		if len(chunkData) == 0 && !(isFinalChunk && canonicalTotalChunks == 1) {
+			http.Error(w, "invalid chunk size: empty chunk body", http.StatusBadRequest)
+			return
+		}
+		if !isFinalChunk && int64(len(chunkData)) < MinChunkSize {
+			http.Error(w, fmt.Sprintf("invalid chunk size: chunk size too small: %d bytes (min: %d)", len(chunkData), MinChunkSize), http.StatusBadRequest)
+			return
+		}
 	}
 
 	// Write chunk to file
@@ -119,82 +185,47 @@ func (s *Server) handleParallelChunk(w http.ResponseWriter, r *http.Request, fil
 	// Track cumulative chunk timing for this file
 	s.SessionMgr.AddChunkDuration(filename, time.Since(chunkStartTime))
 
-	// Persist session checkpoint (every 5 chunks or on completion)
-	// Use non-blocking goroutine to avoid impacting upload performance
-	shouldPersist := len(session.ChunksWritten)%5 == 0 || session.isComplete()
-	if shouldPersist {
-		// Clone session data for async persistence
+	complete := session.isComplete()
+	if complete {
+		// Finalize the file before acknowledging completion so that a
+		// sync/close failure is reported to the client instead of being
+		// mistaken for a successful upload.
 		session.mu.Lock()
-		completedChunks := make([]int, 0, len(session.ChunksWritten))
-		for chunkID := range session.ChunksWritten {
-			completedChunks = append(completedChunks, chunkID)
-		}
-		sessionCopy := &uploadSession{
-			SessionID:     session.SessionID,
-			Filename:      session.Filename,
-			TotalSize:     session.TotalSize,
-			TotalChunks:   session.TotalChunks,
-			FilePath:      session.FilePath,
-			CreatedAt:     session.CreatedAt,
-			LastActivity:  session.LastActivity,
-			checkpoint:    session.checkpoint,
-			ChunksWritten: make(map[int]bool),
-		}
-		for _, id := range completedChunks {
-			sessionCopy.ChunksWritten[id] = true
-		}
-		session.mu.Unlock()
-
-		// Persist asynchronously
-		go func() {
-			persistStart := time.Now()
-			if err := s.SessionMgr.PersistUploadSession(sessionCopy, s.NoEncrypt); err != nil {
-				logging.Warn("Failed to persist upload session",
-					zap.String("session_id", sessionID[:8]),
-					zap.Error(err))
-				metrics.CheckpointSaveErrors.Inc()
-			} else {
-				persistDuration := time.Since(persistStart).Seconds()
-				metrics.CheckpointSaveDuration.Observe(persistDuration)
-				metrics.CheckpointSavesTotal.Inc()
-			}
-		}()
-	}
-
-	// Build response
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-
-	response := map[string]interface{}{
-		"success":  true,
-		"filename": filepath.Base(session.FilePath),
-		"received": len(chunkData),
-		"chunk_id": chunkID,
-		"complete": session.isComplete(),
-	}
-
-	_ = json.NewEncoder(w).Encode(response)
-
-	// Cleanup if complete
-	if session.isComplete() {
-		// Close file handle but keep session for a bit (for late retries)
-		session.mu.Lock()
+		var closeErr error
 		if session.FileHandle != nil {
-			_ = session.FileHandle.Sync()
-			_ = session.FileHandle.Close()
+			if err := session.FileHandle.Sync(); err != nil {
+				closeErr = err
+			}
+			if err := session.FileHandle.Close(); err != nil && closeErr == nil {
+				closeErr = err
+			}
 			session.FileHandle = nil
 		}
 		session.mu.Unlock()
+		if closeErr != nil {
+			logging.Error("Failed to finalize completed upload", zap.String("session_id", sessionID[:8]), zap.Error(closeErr))
+			metrics.ChunkUploadsTotal.WithLabelValues("error").Inc()
+			http.Error(w, "failed to finalize upload", http.StatusInternalServerError)
+			return
+		}
 
-		// Delete checkpoint since transfer is complete
-		stateMgr := s.SessionMgr.GetStateManager()
-		if stateMgr != nil && session.checkpoint != nil {
-			if err := stateMgr.DeleteCheckpoint(sessionID); err != nil {
-				logging.Warn("Failed to delete completed checkpoint", zap.String("session_id", sessionID[:8]), zap.Error(err))
-			} else {
-				metrics.CheckpointCleanups.WithLabelValues("completed").Inc()
-				metrics.ActiveCheckpoints.Dec()
+		// Delete the checkpoint once the upload is complete. Clear the
+		// session's checkpoint pointer first so concurrent/retried completion
+		// requests do not decrement the gauge twice and asynchronous
+		// persistence cannot recreate a completed checkpoint.
+		session.mu.Lock()
+		cp := session.checkpoint
+		session.checkpoint = nil
+		session.mu.Unlock()
+		if cp != nil {
+			if stateMgr := s.SessionMgr.GetStateManager(); stateMgr != nil {
+				if err := stateMgr.DeleteCheckpoint(sessionID); err != nil {
+					logging.Warn("Failed to delete completed checkpoint", zap.String("session_id", sessionID[:8]), zap.Error(err))
+				} else {
+					metrics.CheckpointCleanups.WithLabelValues("completed").Inc()
+				}
 			}
+			metrics.ActiveCheckpoints.Dec()
 		}
 
 		// Force final progress update to ensure it reaches 100%
@@ -212,7 +243,88 @@ func (s *Server) handleParallelChunk(w http.ResponseWriter, r *http.Request, fil
 			time.Sleep(30 * time.Second)
 			s.SessionMgr.CleanupSession(sessionID)
 		}()
+	} else {
+		// Persist session checkpoint (every 5 chunks). Do not persist once
+		// complete to avoid recreating a deleted checkpoint.
+		session.mu.Lock()
+		chunkCount := len(session.ChunksWritten)
+		session.mu.Unlock()
+		if chunkCount%5 == 0 {
+			go func() {
+				persistStart := time.Now()
+				if err := s.SessionMgr.PersistUploadSession(session, s.NoEncrypt); err != nil {
+					logging.Warn("Failed to persist upload session",
+						zap.String("session_id", sessionID[:8]),
+						zap.Error(err))
+					metrics.CheckpointSaveErrors.Inc()
+				} else {
+					persistDuration := time.Since(persistStart).Seconds()
+					metrics.CheckpointSaveDuration.Observe(persistDuration)
+					metrics.CheckpointSavesTotal.Inc()
+				}
+			}()
+		}
 	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+
+	response := map[string]interface{}{
+		"success":  true,
+		"filename": filepath.Base(session.FilePath),
+		"received": len(chunkData),
+		"chunk_id": chunkID,
+		"complete": complete,
+	}
+
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+// expectedChunkLength returns the exact number of bytes a chunk at the given
+// offset is expected to contain, using the session's canonical size metadata.
+// This prevents short or oversized bodies from being recorded as complete chunks.
+// If the total size is unknown, it returns (-1, nil) and the caller should
+// fall back to basic size validation.
+func (s *Server) expectedChunkLength(chunkID int, offset, totalSize int64, totalChunks int) (int64, error) {
+	if totalChunks <= 0 {
+		return 0, fmt.Errorf("invalid total chunks: %d", totalChunks)
+	}
+
+	// Empty file: a single zero-byte chunk.
+	if totalSize == 0 {
+		if totalChunks == 1 && chunkID == 0 && offset == 0 {
+			return 0, nil
+		}
+		// Unknown total size - cannot strictly validate length.
+		return -1, nil
+	}
+
+	chunkSize := int64(s.ChunkSize)
+	if chunkSize <= 0 {
+		chunkSize = 2 * 1024 * 1024
+	}
+
+	expectedOffset := int64(chunkID) * chunkSize
+	if offset != expectedOffset {
+		return 0, fmt.Errorf("offset %d does not match chunk %d (expected %d)", offset, chunkID, expectedOffset)
+	}
+
+	lastChunk := chunkID == totalChunks-1
+	var expected int64
+	if lastChunk {
+		expected = totalSize - offset
+	} else {
+		expected = chunkSize
+	}
+
+	if expected < 0 || expected > MaxChunkSize {
+		return 0, fmt.Errorf("chunk length %d out of range", expected)
+	}
+	if !lastChunk && expected < MinChunkSize {
+		return 0, fmt.Errorf("non-final chunk too small: %d", expected)
+	}
+
+	return expected, nil
 }
 
 // writeChunk writes a chunk of data to the appropriate file position

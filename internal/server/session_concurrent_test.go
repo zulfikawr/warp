@@ -77,6 +77,7 @@ func TestConcurrentSessionCreationKeepsFile(t *testing.T) {
 func TestConcurrentSessionCreationDoesNotTruncateWinner(t *testing.T) {
 	const rounds = 50
 	const goroutines = 8
+	marker := []byte("WINNER-DATA")
 
 	for round := 0; round < rounds; round++ {
 		dir := t.TempDir()
@@ -90,8 +91,21 @@ func TestConcurrentSessionCreationDoesNotTruncateWinner(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				if _, err := server.SessionMgr.GetOrCreateSession(sessionID, "shared.bin", 4096, 1, dir); err != nil {
+				session, err := server.SessionMgr.GetOrCreateSession(sessionID, "shared.bin", 4096, 1, dir)
+				if err != nil {
 					t.Errorf("GetOrCreateSession failed: %v", err)
+					return
+				}
+				// Write a marker as soon as we have the session. If another
+				// goroutine truncates the winner's file during the race, this
+				// marker will be lost.
+				session.mu.Lock()
+				fh := session.FileHandle
+				session.mu.Unlock()
+				if fh != nil {
+					if _, err := fh.WriteAt(marker, 0); err != nil {
+						t.Errorf("WriteAt failed: %v", err)
+					}
 				}
 			}()
 		}
@@ -103,14 +117,25 @@ func TestConcurrentSessionCreationDoesNotTruncateWinner(t *testing.T) {
 			t.Fatalf("round %d: session was not created", round)
 		}
 
-		// The session's file must exist and must have been pre-allocated to
-		// the full size, not left truncated by another goroutine.
 		info, err := os.Stat(session.FilePath)
 		if err != nil {
 			t.Fatalf("round %d: the session's file is missing: %v", round, err)
 		}
 		if info.Size() != 4096 {
 			t.Fatalf("round %d: the session's file is %d bytes, want 4096", round, info.Size())
+		}
+
+		got := make([]byte, len(marker))
+		f, err := os.Open(session.FilePath)
+		if err != nil {
+			t.Fatalf("round %d: opening session file: %v", round, err)
+		}
+		_, _ = f.ReadAt(got, 0)
+		_ = f.Close()
+		for i := range marker {
+			if got[i] != marker[i] {
+				t.Fatalf("round %d: session file was truncated during concurrent creation (got %q at offset 0)", round, got)
+			}
 		}
 	}
 }

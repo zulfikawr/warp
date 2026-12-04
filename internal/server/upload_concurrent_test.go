@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // TestChunkedUploadConcurrentChunks verifies that a transfer whose chunks are
@@ -80,5 +81,13 @@ func TestChunkedUploadConcurrentChunks(t *testing.T) {
 	}
 	if !bytes.Equal(got, data) {
 		t.Fatalf("uploaded file differs from the source: got %d bytes, want %d", len(got), len(data))
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for fileIsOpen(t, filepath.Join(dir, filename)) {
+		if time.Now().After(deadline) {
+			t.Fatal("uploaded file was still open after the transfer completed")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
