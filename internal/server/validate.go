@@ -105,6 +105,21 @@ func ValidateChunkSize(chunkSize int64) error {
 	return nil
 }
 
+// ValidateChunkSizeForPosition checks a chunk size, taking the chunk's position
+// in the transfer into account. The final chunk of a transfer holds the
+// remaining bytes of the file, which is frequently less than MinChunkSize, so
+// the lower bound only applies to non-final chunks.
+func ValidateChunkSizeForPosition(chunkSize int64, isFinalChunk bool) error {
+	if isFinalChunk {
+		if chunkSize > MaxChunkSize {
+			return fmt.Errorf("chunk size too large: %d bytes (max: %d)", chunkSize, MaxChunkSize)
+		}
+		return nil
+	}
+
+	return ValidateChunkSize(chunkSize)
+}
+
 // ValidateContentLength checks if content length is within acceptable bounds
 func ValidateContentLength(contentLength, maxSize int64) error {
 	if contentLength < 0 {

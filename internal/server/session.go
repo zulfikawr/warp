@@ -52,6 +52,7 @@ type uploadSession struct {
 	StartTime     time.Time
 	LastActivity  time.Time
 	mu            sync.Mutex
+	persistMu     sync.Mutex // Serializes checkpoint persistence
 	complete      bool
 	server        *Server            // Reference to server for multi-file progress
 	checkpoint    *resume.Checkpoint // Link to resume checkpoint
@@ -107,13 +108,30 @@ func (m *SessionManager) GetOrCreateSession(sessionID, filename string, totalSiz
 	if err != nil {
 		return nil, fmt.Errorf("failed to sanitize filename: %w", err)
 	}
-	outPath := findUniqueFilename(destDir, sanitized)
-	session.FilePath = outPath
 
-	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create file: %w", err)
+	// Create the file exclusively so that two goroutines can never end up
+	// writing to the same path. findUniqueFilename is only unique at the
+	// moment it is called, so the name is re-checked when the file is opened:
+	// opening without O_EXCL would truncate the file another goroutine is
+	// already writing to.
+	var outPath string
+	var f *os.File
+	for attempt := 0; attempt < 1000; attempt++ {
+		candidate := findUniqueFilename(destDir, sanitized)
+		file, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		if err == nil {
+			outPath = candidate
+			f = file
+			break
+		}
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("failed to create file: %w", err)
+		}
 	}
+	if f == nil {
+		return nil, fmt.Errorf("failed to create file: too many name collisions for %q", sanitized)
+	}
+	session.FilePath = outPath
 
 	if totalSize > 0 {
 		if err := f.Truncate(totalSize); err != nil {
@@ -126,7 +144,9 @@ func (m *SessionManager) GetOrCreateSession(sessionID, filename string, totalSiz
 
 	// Atomically store the session - if another goroutine created it first, use theirs
 	if actual, loaded := m.uploadSessions.LoadOrStore(sessionID, session); loaded {
-		// Another goroutine created the session first, close our file and use theirs
+		// Another goroutine created the session first, close our file and use theirs.
+		// Our file was created exclusively, so removing it cannot affect the
+		// file the winner is using.
 		_ = f.Close()
 		_ = os.Remove(outPath)
 		return actual.(*uploadSession), nil
@@ -192,47 +212,94 @@ func (m *SessionManager) GetChunkStat(name string) *chunkStat {
 	return val.(*chunkStat)
 }
 
-// PersistUploadSession saves an upload session to a checkpoint file
+// PersistUploadSession saves an upload session to a checkpoint file.
+// It snapshots session state under lock, performs disk I/O without holding
+// session.mu, and then re-attaches the checkpoint to the live session if it
+// is still in progress.
 func (m *SessionManager) PersistUploadSession(session *uploadSession, noEncrypt bool) error {
 	if m.stateManager == nil {
 		return nil // State manager not initialized
 	}
 
+	session.persistMu.Lock()
+	defer session.persistMu.Unlock()
+
 	session.mu.Lock()
-	defer session.mu.Unlock()
-
-	// Create or update checkpoint
-	if session.checkpoint == nil {
-		// Create new checkpoint
-		opts := resume.CheckpointOptions{
-			SessionID:       session.SessionID,
-			SourcePath:      session.Filename, // Original filename
-			DestinationPath: session.FilePath,
-			Direction:       "upload",
-			TotalSize:       session.TotalSize,
-			ChunkSize:       int64(session.TotalSize / int64(session.TotalChunks)),
-			TotalChunks:     session.TotalChunks,
-			Encrypted:       !noEncrypt,
-		}
-
-		cp, err := m.stateManager.CreateCheckpoint(opts)
-		if err != nil {
-			return fmt.Errorf("failed to create checkpoint: %w", err)
-		}
-		session.checkpoint = cp
-		metrics.ActiveCheckpoints.Inc()
+	if session.complete {
+		session.mu.Unlock()
+		return nil
 	}
-
-	// Update checkpoint with current progress
+	checkpoint := session.checkpoint
+	sessionID := session.SessionID
+	filename := session.Filename
+	filePath := session.FilePath
+	totalSize := session.TotalSize
+	totalChunks := session.TotalChunks
 	completedChunks := make([]int, 0, len(session.ChunksWritten))
 	for chunkID := range session.ChunksWritten {
 		completedChunks = append(completedChunks, chunkID)
 	}
-	session.checkpoint.CompletedChunks = completedChunks
-	session.checkpoint.UpdatedAt = time.Now()
+	session.mu.Unlock()
 
-	// Save checkpoint
-	if err := m.stateManager.UpdateCheckpoint(session.checkpoint); err != nil {
+	if checkpoint == nil {
+		chunkSize := int64(0)
+		if totalChunks > 0 {
+			chunkSize = totalSize / int64(totalChunks)
+		}
+		cp, err := m.stateManager.CreateCheckpoint(resume.CheckpointOptions{
+			SessionID:       sessionID,
+			SourcePath:      filename, // Original filename
+			DestinationPath: filePath,
+			Direction:       "upload",
+			TotalSize:       totalSize,
+			ChunkSize:       chunkSize,
+			TotalChunks:     totalChunks,
+			Encrypted:       !noEncrypt,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to create checkpoint: %w", err)
+		}
+
+		session.mu.Lock()
+		if session.complete {
+			// Completion won the race; drop the checkpoint we just created.
+			session.mu.Unlock()
+			_ = m.stateManager.DeleteCheckpoint(sessionID)
+			return nil
+		}
+		if session.checkpoint == nil {
+			session.checkpoint = cp
+			checkpoint = cp
+			metrics.ActiveCheckpoints.Inc()
+		} else {
+			// Another goroutine attached a checkpoint first. Use it and
+			// discard the one we just created.
+			checkpoint = session.checkpoint
+			session.mu.Unlock()
+			_ = m.stateManager.DeleteCheckpoint(cp.SessionID)
+			goto updateCheckpoint
+		}
+		session.mu.Unlock()
+	}
+
+updateCheckpoint:
+	session.mu.Lock()
+	if session.complete {
+		session.mu.Unlock()
+		return nil
+	}
+	if session.checkpoint != nil {
+		checkpoint = session.checkpoint
+	}
+	if checkpoint == nil {
+		session.mu.Unlock()
+		return nil
+	}
+	checkpoint.CompletedChunks = completedChunks
+	checkpoint.UpdatedAt = time.Now()
+	session.mu.Unlock()
+
+	if err := m.stateManager.UpdateCheckpoint(checkpoint); err != nil {
 		return fmt.Errorf("failed to update checkpoint: %w", err)
 	}
 
