@@ -52,6 +52,7 @@ type uploadSession struct {
 	StartTime     time.Time
 	LastActivity  time.Time
 	mu            sync.Mutex
+	persistMu     sync.Mutex // Serializes checkpoint persistence
 	complete      bool
 	server        *Server            // Reference to server for multi-file progress
 	checkpoint    *resume.Checkpoint // Link to resume checkpoint
@@ -219,6 +220,9 @@ func (m *SessionManager) PersistUploadSession(session *uploadSession, noEncrypt 
 	if m.stateManager == nil {
 		return nil // State manager not initialized
 	}
+
+	session.persistMu.Lock()
+	defer session.persistMu.Unlock()
 
 	session.mu.Lock()
 	if session.complete {

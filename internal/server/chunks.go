@@ -177,10 +177,10 @@ func (s *Server) handleParallelChunk(w http.ResponseWriter, r *http.Request, fil
 		return
 	}
 
-	// Record chunk metrics
+	// Record chunk timing metrics. Success/failure outcome is recorded once the
+	// request outcome is known.
 	chunkDuration := time.Since(chunkStartTime).Seconds()
 	metrics.ChunkUploadDuration.Observe(chunkDuration)
-	metrics.ChunkUploadsTotal.WithLabelValues("success").Inc()
 
 	// Track cumulative chunk timing for this file
 	s.SessionMgr.AddChunkDuration(filename, time.Since(chunkStartTime))
@@ -266,6 +266,8 @@ func (s *Server) handleParallelChunk(w http.ResponseWriter, r *http.Request, fil
 		}
 	}
 
+	metrics.ChunkUploadsTotal.WithLabelValues("success").Inc()
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 
@@ -302,6 +304,14 @@ func (s *Server) expectedChunkLength(chunkID int, offset, totalSize int64, total
 	chunkSize := int64(s.ChunkSize)
 	if chunkSize <= 0 {
 		chunkSize = 2 * 1024 * 1024
+	}
+
+	expectedTotalChunks := int((totalSize + chunkSize - 1) / chunkSize)
+	if expectedTotalChunks <= 0 {
+		expectedTotalChunks = 1
+	}
+	if totalChunks != expectedTotalChunks {
+		return 0, fmt.Errorf("chunk total %d does not match expected %d for size %d", totalChunks, expectedTotalChunks, totalSize)
 	}
 
 	expectedOffset := int64(chunkID) * chunkSize
